@@ -1,0 +1,143 @@
+# Сборка Speech2Text.exe из архива Speech2Text.zip, лежащего в корне репозитория.
+#
+# Когда запускается:
+#   * при загрузке нового Speech2Text.zip (или этого файла) в ветку main/master;
+#   * вручную: Actions → Build Speech2Text → Run workflow;
+#   * при создании тега вида v1.0.0 — дополнительно публикуется релиз с готовой программой.
+#
+# Где взять результат: Actions → нужный запуск → блок Artifacts → Speech2Text-windows.
+
+name: Build Speech2Text
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "Speech2Text.zip"
+      - ".github/workflows/build.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # нужно только для публикации релиза по тегу
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Получить файлы репозитория
+        uses: actions/checkout@v4
+
+      - name: Распаковать архив
+        run: |
+          if (-not (Test-Path "Speech2Text.zip")) {
+            Write-Error "В корне репозитория нет файла Speech2Text.zip"
+            exit 1
+          }
+          Expand-Archive -Path "Speech2Text.zip" -DestinationPath "_src" -Force
+          # Архив может содержать папку Speech2Text/ или файлы сразу в корне.
+          $root = if (Test-Path "_src/Speech2Text/main.py") { "_src/Speech2Text" }
+                  elseif (Test-Path "_src/main.py") { "_src" }
+                  else { Write-Error "В архиве не найден main.py"; exit 1 }
+          "SRC=$((Resolve-Path $root).Path)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem -Recurse $root | Select-Object -First 40 FullName
+
+      - name: Установить Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: _src/**/requirements.txt
+
+      - name: Установить зависимости
+        working-directory: ${{ env.SRC }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install "pyinstaller>=6.6"
+
+      - name: Проверить код (тесты)
+        working-directory: ${{ env.SRC }}
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m compileall -q main.py app
+          python -m unittest discover -s tests -v
+
+      - name: Определить версию
+        id: ver
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") { $v = $env:GITHUB_REF_NAME }
+          else { $v = "build-$($env:GITHUB_RUN_NUMBER)" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Собрать exe (PyInstaller)
+        working-directory: ${{ env.SRC }}
+        run: |
+          $icon = @()
+          if (Test-Path "assets/icon.ico") { $icon = @("--icon", "assets/icon.ico", "--add-data", "assets;assets") }
+          python -m PyInstaller --noconfirm --clean --windowed `
+            --name Speech2Text `
+            @icon `
+            --collect-all faster_whisper `
+            --collect-all ctranslate2 `
+            --collect-all onnxruntime `
+            --collect-all tokenizers `
+            --collect-all av `
+            --collect-all tkinterdnd2 `
+            main.py
+          if (-not (Test-Path "dist/Speech2Text/Speech2Text.exe")) {
+            Write-Error "Speech2Text.exe не создан"
+            exit 1
+          }
+          Copy-Item README.md dist/Speech2Text/ -ErrorAction SilentlyContinue
+
+      - name: Проверить, что exe запускается
+        working-directory: ${{ env.SRC }}
+        run: |
+          # Запускаем на 15 секунд: если программа сразу упала — сборка неисправна.
+          $p = Start-Process -FilePath "dist/Speech2Text/Speech2Text.exe" -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Write-Error "Speech2Text.exe завершился сразу после запуска (код $($p.ExitCode))"
+            exit 1
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "exe запускается нормально"
+
+      - name: Упаковать программу
+        working-directory: ${{ env.SRC }}
+        run: |
+          $name = "Speech2Text-windows-${{ steps.ver.outputs.version }}.zip"
+          Compress-Archive -Path "dist/Speech2Text" -DestinationPath "$env:GITHUB_WORKSPACE/$name" -CompressionLevel Optimal
+          "PKG=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Размер: $([math]::Round((Get-Item "$env:GITHUB_WORKSPACE/$name").Length / 1MB, 1)) МБ"
+
+      - name: Загрузить в Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Speech2Text-windows
+          path: ${{ env.PKG }}
+          retention-days: 30
+          compression-level: 0   # уже zip
+
+      - name: Опубликовать релиз (только для тегов v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.PKG }}
+          name: Speech2Text ${{ steps.ver.outputs.version }}
+          body: |
+            Готовая программа для Windows 10/11 (64-bit), Python не нужен.
+            Скачайте архив, распакуйте и запустите `Speech2Text.exe`.
+            При первом распознавании один раз скачивается модель Whisper.
